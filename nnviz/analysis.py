@@ -75,7 +75,7 @@ def find_residuals(graph: Graph, mark_edges: bool = True) -> List[Residual]:
         if e.kind == "residual":
             e.kind = "data"
 
-    for nid in sorted(graph.nodes, key=lambda k: graph.nodes[k].order):
+    for nid in sorted(graph.nodes, key=lambda k: graph.nodes[k].sort_key):
         if not is_merge_add(graph, nid):
             continue
         ins = [p for p in preds[nid] if graph.nodes[p].kind not in ("param",)]
@@ -99,7 +99,7 @@ def find_residuals(graph: Graph, mark_edges: bool = True) -> List[Residual]:
             common = (anc(a) | {a}) & (anc(b) | {b})
             common = {c for c in common if graph.nodes[c].kind != "param"}
             if common:
-                fork = max(common, key=lambda c: graph.nodes[c].order)
+                fork = max(common, key=lambda c: graph.nodes[c].sort_key)
                 path_a = _closure(fork, succs, anc(a) | {a})
                 path_b = _closure(fork, succs, anc(b) | {b})
                 if len(path_a) > len(path_b):

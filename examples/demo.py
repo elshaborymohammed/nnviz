@@ -1,17 +1,18 @@
 """Render a gallery of models with nnviz.
 
-    .venv/bin/python examples/demo.py          # writes PNG + SVG files to out/
+    .venv/bin/python examples/demo.py                 # every model, PNG + SVG in out/
+    .venv/bin/python examples/demo.py mini_gpt mlp    # just these
 """
 import math
 import sys
 from pathlib import Path
 
 import torch
-from torch import nn
 import torch.nn.functional as F
+from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nnviz import NNVisualizer  # noqa: E402
+from nnviz import NNVisualizer
 
 OUT = Path(__file__).resolve().parents[1] / "out"
 
@@ -132,26 +133,38 @@ class TinyResNet(nn.Module):
         return self.fc(self.pool(self.stage2(self.stage1(self.stem(x)))).flatten(1))
 
 
-def main():
-    OUT.mkdir(exist_ok=True)
+def gallery():
+    """name -> (model factory, example input, NNVisualizer options, expand views)."""
     src = torch.randint(0, 1000, (1, 10))
     tgt = torch.randint(0, 1000, (1, 9))
-    jobs = [
-        # ("seq2seq_transformer", Seq2SeqTransformer(), (src, tgt), {}),
-        # ("seq2seq_transformer_color", Seq2SeqTransformer(), (src, tgt), {"theme": "color"}),
-        # ("pytorch_nn_transformer", nn.Transformer(64, 4, 3, 3, 256), None, {}),
-        ("mini_gpt", MiniGPT(), src, {}),
-        # ("mini_bert", MiniBERT(), src, {"theme": "color"}),
-        # ("tiny_resnet", TinyResNet(), torch.randn(1, 3, 32, 32), {"theme": "color"}),
-        ("mlp", nn.Sequential(nn.Linear(784, 256), nn.ReLU(), nn.Linear(256, 64), nn.ReLU(),
-                              nn.Linear(64, 10)), None, {}),
-    ]
-    for name, model, inputs, kwargs in jobs:
-        viz = NNVisualizer(model, inputs, **kwargs)
+    return {
+        "seq2seq_transformer": (Seq2SeqTransformer, (src, tgt), {}, (True,)),
+        "seq2seq_transformer_color": (Seq2SeqTransformer, (src, tgt), {"theme": "color"}, ()),
+        "pytorch_nn_transformer": (lambda: nn.Transformer(64, 4, 3, 3, 256), None, {}, ()),
+        "mini_gpt": (MiniGPT, src, {}, (True, "all")),
+        "mini_bert": (MiniBERT, src, {"theme": "color"}, (True,)),
+        "tiny_resnet": (TinyResNet, torch.randn(1, 3, 32, 32), {"theme": "color"}, ()),
+        "mlp": (lambda: nn.Sequential(nn.Linear(784, 256), nn.ReLU(), nn.Linear(256, 64), nn.ReLU(),
+                                      nn.Linear(64, 10)), None, {}, ()),
+    }
+
+
+def main(names=()):
+    OUT.mkdir(exist_ok=True)
+    jobs = gallery()
+    unknown = set(names) - set(jobs)
+    if unknown:
+        sys.exit(f"unknown model(s): {', '.join(sorted(unknown))}; choose from {', '.join(jobs)}")
+    for name in names or jobs:
+        build, inputs, kwargs, views = jobs[name]
+        viz = NNVisualizer(build(), inputs, **kwargs)
         print(viz.summary())
         for ext in ("png", "svg"):
             print("  ->", viz.draw(OUT / f"{name}.{ext}"))
+        for expand in views:   # the same visualizer, drawn open
+            suffix = "expanded" if expand is True else f"expanded_{expand}"
+            print("  ->", viz.draw(OUT / f"{name}_{suffix}.png", expand=expand))
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

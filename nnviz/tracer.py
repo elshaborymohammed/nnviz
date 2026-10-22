@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import logging
+import os
+import sys
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -20,6 +23,8 @@ from torch import nn
 from torch.overrides import TorchFunctionMode
 
 from .graph import Graph, Node
+
+logger = logging.getLogger(__name__)
 
 # Ops that only rearrange / view data: the output inherits the producer of the
 # input instead of becoming a node of its own.
@@ -57,6 +62,29 @@ IGNORED = {
     "randn", "tensor", "as_tensor", "finfo", "iinfo", "cumsum",
     "__index__", "get_device", "__reduce_ex__", "__deepcopy__",
 }
+
+# Ops whose argument shapes are kept (head count / head size for attention).
+_SHAPE_OPS = {"scaled_dot_product_attention", "matmul", "softmax"}
+
+_TORCH_DIR = os.path.dirname(torch.__file__)
+
+
+def _frame_tags(limit: int = 8) -> tuple:
+    """Names of the user functions an op was called from, innermost first, up
+    to the ``forward`` of the module running it (e.g. ``("rotate_half",
+    "apply_rotary_pos_emb")``).  Lets passes recognise helpers such as RoPE."""
+    tags = []
+    f = sys._getframe(2)
+    while f is not None and len(tags) < limit:
+        code = f.f_code
+        if not (code.co_filename.startswith(_TORCH_DIR) or code.co_filename == __file__):
+            if code.co_argcount and code.co_varnames[0] == "self" \
+                    and isinstance(f.f_locals.get("self"), nn.Module):
+                break
+            tags.append(code.co_name)
+        f = f.f_back
+    return tuple(tags)
+
 
 _OP_ALIASES = {
     "__add__": "add", "__radd__": "add", "add_": "add", "__iadd__": "add",
@@ -114,7 +142,7 @@ class Tracer:
         self.model = model
         self.pass_through = PASS_THROUGH | set(ignore_ops)
         # Modules drawn as a single node even though they have children.
-        self.leaf_types = (nn.MultiheadAttention,) + tuple(leaf_types)
+        self.leaf_types = (nn.MultiheadAttention, *leaf_types)
 
     # ----------------------------------------------------------------- public
     def trace(self, inputs: Any) -> Graph:
@@ -186,6 +214,11 @@ class Tracer:
             self._counter += 1
         self._set_producer(tensor, nid)
         return nid
+
+    def _first_src(self, value) -> Optional[str]:
+        """Producer of the first tensor in an argument (``None`` if unknown)."""
+        tensors = flatten_tensors(value)
+        return self._producer.get(id(tensors[0])) if tensors else None
 
     def _connect_inputs(self, nid: str, tensors) -> List[str]:
         srcs = []
@@ -260,6 +293,9 @@ class Tracer:
             if isinstance(v, (bool, int, float, str)) or v is None
             or isinstance(v, torch.Tensor)}
         module._nnviz_nargs = len(args)
+        module._nnviz_arg_srcs = [self._first_src(a) for a in args]
+        module._nnviz_kwarg_srcs = {k: self._first_src(v) for k, v in kwargs.items()
+                                    if flatten_tensors(v)}
         return None
 
     def _post_hook(self, module, args, kwargs, output):
@@ -279,7 +315,9 @@ class Tracer:
                     params=count_params(module),
                     meta={"leaf": is_leaf, "parent": parent, "call": call,
                           "module": module,
-                          "kwargs": getattr(module, "_nnviz_kwargs", {})})
+                          "kwargs": getattr(module, "_nnviz_kwargs", {}),
+                          "arg_srcs": getattr(module, "_nnviz_arg_srcs", []),
+                          "kwarg_srcs": getattr(module, "_nnviz_kwarg_srcs", {})})
         self._counter += 1
         ins, outs = getattr(module, "_nnviz_in", []), flatten_tensors(output)
         node.meta["in_shape"] = tuple(ins[0].shape) if ins else None
@@ -293,7 +331,8 @@ class Tracer:
         else:
             # Container modules are only scope markers for their contents.
             self.graph.meta.setdefault("containers", {})[name] = node
-        for attr in ("_nnviz_in", "_nnviz_kwargs", "_nnviz_nargs"):
+        for attr in ("_nnviz_in", "_nnviz_kwargs", "_nnviz_nargs", "_nnviz_arg_srcs",
+                     "_nnviz_kwarg_srcs"):
             if hasattr(module, attr):
                 delattr(module, attr)
         return None
@@ -324,6 +363,15 @@ class Tracer:
         node = self.graph.add_node(Node(nid, "op", canonical, name=canonical,
                                         path=scope, order=self._counter))
         self._connect_inputs(nid, known)
+        # Which producer fed which argument (query / key / value of attention, ...)
+        # and the helper functions the op was called from (e.g. RoPE helpers).
+        node.meta["arg_srcs"] = [self._first_src(a) for a in args]
+        node.meta["kwarg_srcs"] = {k: self._first_src(v) for k, v in kwargs.items()
+                                   if flatten_tensors(v)}
+        node.meta["fn"] = _frame_tags()
+        if canonical in _SHAPE_OPS:
+            node.meta["arg_shapes"] = [tuple(a.shape) if isinstance(a, torch.Tensor) else None
+                                       for a in args]
         if kwargs.get("is_causal") is True:  # attn_mask may only be padding
             node.meta["masked"] = True
         if canonical in DROPOUT_OPS:
@@ -344,7 +392,7 @@ class _Recorder(TorchFunctionMode):
         try:
             self.tracer._on_function(func, args, kwargs, out)
         except Exception:  # never let visualisation break the forward pass
-            pass
+            logger.debug("nnviz: could not record %s", _op_name(func), exc_info=True)
         return out
 
 

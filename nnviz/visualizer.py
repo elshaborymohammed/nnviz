@@ -1,13 +1,14 @@
 """High-level entry point: ``NNVisualizer(model).draw("model.png")``."""
 from __future__ import annotations
 
+import dataclasses
 import io
-import re
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional, Union
 
 from torch import nn
 
+from . import expand as X
 from . import transforms as T
 from .analysis import detect_architecture, find_residuals
 from .graph import Graph
@@ -39,6 +40,8 @@ class NNVisualizer:
         merge_ffn: fold ``Linear → act → Linear`` residual branches into
             ``Feed Forward``.
         merge_add_norm: fuse ``x + sublayer(x) → LayerNorm`` into ``Add & Norm``.
+        fuse_activations: draw the activation and dropout that follow a linear
+            layer as a line inside its block (``ReLU · Dropout p=0.2``).
         hide_dropout: drop Dropout layers (Identity layers are always dropped).
         hide_inputs: regex of input names not to draw (masks by default).
         group_pattern: regex of module names drawn as labelled groups
@@ -47,6 +50,19 @@ class NNVisualizer:
         extra_passes: callables ``f(graph)`` run after the built-in passes.
         **render_options: any field of :class:`RenderOptions`
             (``direction``, ``splines``, ``show_params``, ``show_shapes``, ...).
+
+    Whether blocks are drawn open is chosen per render, so one visualizer can
+    draw both views: ``v.draw("model.png")`` and ``v.draw("inside.png", expand=True)``
+    (likewise :meth:`plot`, :meth:`to_bytes`, :meth:`to_dot`).  ``expand``:
+
+        * ``None`` / ``False`` (default): attention and feed-forward as one box each;
+        * ``True``: open attention (Q / K / V projections, RoPE, scaled dot-product
+          attention, output projection) and feed-forward blocks (their linear
+          layers and activations, gate / up / down for SwiGLU);
+        * ``"all"``: also open scaled dot-product attention into
+          MatMul → Scale → Mask → Softmax → MatMul;
+        * a string or list of kinds: ``"attention"``, ``"ffn"``, ``"sdpa"``
+          (e.g. ``expand="attention,sdpa"``).
     """
 
     def __init__(self, model: nn.Module, input_data: Any = None, *,
@@ -56,6 +72,7 @@ class NNVisualizer:
                  collapse_repeats: bool = True,
                  merge_ffn: bool = True,
                  merge_add_norm: bool = True,
+                 fuse_activations: bool = True,
                  hide_dropout: bool = False,
                  hide_inputs: Optional[str] = r"mask",
                  group_pattern: Optional[str] = r"(^|\.)(encoder|decoder)$",
@@ -76,15 +93,21 @@ class NNVisualizer:
         self.collapse_repeats = collapse_repeats
         self.merge_ffn = merge_ffn
         self.merge_add_norm = merge_add_norm
+        self.fuse_activations = fuse_activations
         self.hide_dropout = hide_dropout
         self.hide_inputs = hide_inputs
         self.group_pattern = group_pattern
         self.show_sublayers = show_sublayers
         self.leaf_types = tuple(leaf_types)
         self.extra_passes = list(extra_passes)
+        self.expand: frozenset = frozenset()    # kinds the current graph was built with
+        if "expand" in render_options:
+            raise TypeError("expand is chosen per render: v.draw(path, expand=True) / "
+                            "v.plot(expand=True)")
         self.options = RenderOptions(**render_options)
         self.graph: Optional[Graph] = None
         self.architecture: Optional[str] = None
+        self._built: dict = {}                  # expand kinds -> (graph, architecture, residuals)
 
     # ------------------------------------------------------------ pipeline
     def trace(self) -> Graph:
@@ -94,32 +117,49 @@ class NNVisualizer:
     def passes(self) -> List[Pass]:
         """The ordered list of graph rewrites; override to customise."""
         m = self.model
-        ps: List[Pass] = [T.record_attention_flags,
+        ps: List[Pass] = [T.rehome_shared_modules, T.record_attention_flags,
                           lambda g: T.hide_inputs(g, self.hide_inputs)]
         if self.hide_dropout:
             ps.append(T.drop_nodes)
         else:
             ps.append(lambda g: T.drop_nodes(g, types=("Identity",), categories=()))
-        ps.append(lambda g: T.collapse_modules(g, m, self.collapse_rule, self.max_depth))
+        opened = X.expand_rule(self.expand) if self.expand else None
+        ps.append(lambda g: T.collapse_modules(g, m, self.collapse_rule, self.max_depth,
+                                               expand=opened))
+        if "attention" in self.expand:
+            ps.append(X.synthesize_mha)
         if self.collapse_repeats:
             ps.append(lambda g: T.collapse_repeats(g, m))
-        if self.merge_ffn:
+        if "attention" in self.expand:
+            ps.append(X.mark_attention_groups)
+            ps.append(lambda g: X.expand_attention(g, sdpa="sdpa" in self.expand))
+        if "ffn" in self.expand:
+            ps.append(X.expand_feed_forward)
+        elif self.merge_ffn:
             ps.append(T.merge_feed_forward)
+        if self.fuse_activations:
+            ps.append(T.fuse_linear_extras)
         if self.merge_add_norm:
             ps.append(T.merge_add_norm)
         ps.extend(self.extra_passes)
         return ps
 
-    def build(self) -> Graph:
-        graph = self.trace()
-        for p in self.passes():
-            p(graph)
-        graph.prune_to_outputs()
-        self.architecture = detect_architecture(self.model, graph)
-        T.assign_labels(graph, self.architecture)
-        self.residuals = find_residuals(graph)
-        self.graph = graph
-        return graph
+    def build(self, expand: X.ExpandSpec = None) -> Graph:
+        """Trace and rewrite the model (cached per ``expand`` setting)."""
+        kinds = X.parse_expand(expand)
+        if kinds not in self._built:
+            self.expand = kinds
+            graph = self.trace()
+            for p in self.passes():
+                p(graph)
+            graph.prune_to_outputs()
+            arch = detect_architecture(self.model, graph)
+            T.assign_labels(graph, arch)
+            X.label_groups(graph, arch)
+            self._built[kinds] = (graph, arch, find_residuals(graph))
+        self.expand = kinds
+        self.graph, self.architecture, self.residuals = self._built[kinds]
+        return self.graph
 
     def _title(self, graph: Graph) -> str:
         total, trainable = graph.meta["total_params"], graph.meta["trainable_params"]
@@ -134,32 +174,38 @@ class NNVisualizer:
                 f'<BR/><FONT POINT-SIZE="{self.theme.font_size - 1}" COLOR="{self.theme.muted_color}">'
                 f'{arch} · {sub}</FONT><BR/> ')
 
-    def to_dot(self) -> str:
-        graph = self.graph or self.build()
+    def to_dot(self, expand: X.ExpandSpec = None) -> str:
+        """Graphviz DOT source; ``expand`` opens blocks (see the class docstring)."""
+        graph = self.build(expand)
         clusters = build_clusters(graph, self.residuals, self.group_pattern,
                                   self.collapse_repeats, self.show_sublayers,
                                   "residual block" if self.architecture == "generic" else "sublayer")
-        if self.options.title is None:
-            self.options.title = self._title(graph)
-        return GraphvizRenderer(self.theme, self.options).to_dot(graph, clusters)
+        options = self.options
+        if options.title is None:
+            options = dataclasses.replace(options, title=self._title(graph))
+        return GraphvizRenderer(self.theme, options).to_dot(graph, clusters)
 
-    def draw(self, path: Union[str, Path] = "model.png") -> Path:
-        """Render to ``.png``, ``.svg``, ``.pdf`` or ``.dot`` (by extension)."""
-        return GraphvizRenderer(self.theme, self.options).render(self.to_dot(), str(path))
+    def draw(self, path: Union[str, Path] = "model.png", expand: X.ExpandSpec = None) -> Path:
+        """Render to ``.png``, ``.svg``, ``.pdf`` or ``.dot`` (by extension).
 
-    def to_bytes(self, fmt: str = "png") -> bytes:
+        ``expand=True`` draws the inside of attention and feed-forward blocks,
+        ``"all"`` also opens scaled dot-product attention (see the class docstring).
+        """
+        return GraphvizRenderer(self.theme, self.options).render(self.to_dot(expand), str(path))
+
+    def to_bytes(self, fmt: str = "png", expand: X.ExpandSpec = None) -> bytes:
         """Render to ``png`` / ``svg`` / ``pdf`` bytes in memory (no file written)."""
-        return GraphvizRenderer(self.theme, self.options).render_bytes(self.to_dot(), fmt)
+        return GraphvizRenderer(self.theme, self.options).render_bytes(self.to_dot(expand), fmt)
 
-    def plot(self, ax=None, figsize=None, show: bool = True):
+    def plot(self, ax=None, figsize=None, show: bool = True, expand: X.ExpandSpec = None):
         """Display the diagram without saving it.
 
         Inside Jupyter / IPython kernels it is shown inline; elsewhere it is drawn
         with matplotlib (on ``ax`` if given, otherwise a new figure sized to the
         image, capped at 10 inches tall).  Returns the matplotlib axes, or
-        ``None`` when shown inline.
+        ``None`` when shown inline.  ``expand`` opens blocks, as in :meth:`draw`.
         """
-        png = self.to_bytes("png")
+        png = self.to_bytes("png", expand)
         if ax is None and _in_notebook():
             from IPython.display import Image, display
             display(Image(data=png))
@@ -182,31 +228,41 @@ class NNVisualizer:
             plt.show()
         return ax
 
+    @staticmethod
+    def help(topic: Optional[str] = None) -> None:
+        """Print every option with its default and meaning (``NNVisualizer.help("render")``)."""
+        from .reference import help as _help
+        _help(topic)
+
     def _repr_png_(self) -> bytes:
         """Lets a bare ``NNVisualizer(...)`` at the end of a notebook cell render itself."""
         return self.to_bytes("png")
 
-    def summary(self) -> str:
+    def summary(self, expand: X.ExpandSpec = None) -> str:
         """Text overview of the drawn blocks."""
-        graph = self.graph or self.build()
+        graph = self.build(expand)
         rows = [f"{graph.meta['model_class']} ({self.architecture}), "
                 f"{human_count(graph.meta['total_params'])} params"]
         for scope, info in graph.meta.get("repeats", {}).items():
             rows.append(f"  {info['count']}× {info['type']} @ {scope} "
                         f"({human_count(info['params'])} params each)")
         rows.append(f"  {len(graph.nodes)} blocks, {len(self.residuals)} residual connections")
+        for info in graph.meta.get("groups", {}).values():
+            rows.append(f"  open: {info.get('title', info['kind'])} "
+                        f"({human_count(info.get('params', 0))} params)")
         return "\n".join(rows)
 
 
 def draw_model(model: nn.Module, path: Union[str, Path] = "model.png",
-               input_data: Any = None, **kwargs) -> Path:
+               input_data: Any = None, expand: X.ExpandSpec = None, **kwargs) -> Path:
     """One-liner: ``draw_model(model, "model.svg")``."""
-    return NNVisualizer(model, input_data, **kwargs).draw(path)
+    return NNVisualizer(model, input_data, **kwargs).draw(path, expand=expand)
 
 
-def plot_model(model: nn.Module, input_data: Any = None, ax=None, **kwargs):
+def plot_model(model: nn.Module, input_data: Any = None, ax=None,
+               expand: X.ExpandSpec = None, **kwargs):
     """One-liner: ``plot_model(model)`` shows the diagram without saving it."""
-    return NNVisualizer(model, input_data, **kwargs).plot(ax=ax)
+    return NNVisualizer(model, input_data, **kwargs).plot(ax=ax, expand=expand)
 
 
 def _in_notebook() -> bool:

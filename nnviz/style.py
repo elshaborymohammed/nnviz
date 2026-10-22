@@ -69,9 +69,18 @@ def categorize(node: Node) -> str:
     return "other"
 
 
+_ACTIVATIONS = {"silu": "SiLU", "swish": "SiLU", "gelu": "GELU", "relu": "ReLU",
+                "tanh": "Tanh", "sigmoid": "Sigmoid", "mish": "Mish", "elu": "ELU"}
+
+
 def friendly_name(type_name: str) -> str:
     if type_name in FRIENDLY_NAMES:
         return FRIENDLY_NAMES[type_name]
+    if type_name.endswith("Activation"):   # HF: SiLUActivation, NewGELUActivation, ...
+        low = type_name.lower()
+        name = next((v for k, v in _ACTIVATIONS.items() if k in low), None)
+        if name:
+            return name
     # CamelCase / snake_case → "Title Case"
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z][a-z])", " ", type_name).replace("_", " ")
     return words[:1].upper() + words[1:]
@@ -133,6 +142,7 @@ class Theme:
     text_color: str = "#111111"
     muted_color: str = "#666666"
     param_color: str = "#2b6f8a"
+    extras_color: str = "#8a4b2b"     # activation / dropout line inside a block
     edge_color: str = "#222222"
     residual_color: str = "#222222"
     node_border: str = "#111111"
@@ -145,6 +155,9 @@ class Theme:
     module_border: str = "#bbbbbb"
     fills: Dict[str, str] = field(default_factory=lambda: {"default": "white"})
     sublayer_node_fill: str = "#e9f8f4"
+    # Boxes around the inside of attention / feed-forward blocks (expand=...).
+    block_fills: Dict[str, str] = field(default_factory=lambda: {"default": "white"})
+    block_border: str = "#8c8c8c"
 
     def fill(self, category: str) -> str:
         return self.fills.get(category, self.fills.get("default", "white"))
@@ -158,6 +171,8 @@ COLORFUL = Theme(
     sublayer_fills=("#f5f5f5", "#ededed", "#e4e4e4"),
     sublayer_label_color="#888888",
     sublayer_node_fill="",
+    block_fills={"default": "#ffffff", "attention": "#fff3e0", "ffn": "#e8f5fb"},
+    block_border="#b0b0b0",
     fills={
         "default": "#ffffff",
         "attention": "#fbd9a6",
@@ -167,6 +182,7 @@ COLORFUL = Theme(
         "add_norm": "#f3f4c0",
         "embedding": "#f9cfcf",
         "positional": "#ffffff",
+        "rope": "#f7d6e6",
         "softmax": "#c8eac9",
         "activation": "#e6f2d9",
         "dropout": "#eeeeee",

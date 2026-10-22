@@ -12,7 +12,9 @@ def make_dummy_input(model: nn.Module, seq_len: int = 8, batch: int = 1) -> Any:
     device = next((p.device for p in model.parameters()), torch.device("cpu"))
     config = getattr(model, "config", None)
 
-    if config is not None:  # HuggingFace models
+    # HuggingFace models (PretrainedConfig). A plain `self.config` dataclass on a
+    # hand-written model falls through to the generic layer-based guess below.
+    if config is not None and callable(getattr(config, "to_dict", None)):
         if hasattr(config, "num_channels") and hasattr(config, "image_size"):
             size = config.image_size if isinstance(config.image_size, int) else config.image_size[0]
             return {"pixel_values": torch.randn(batch, config.num_channels, size, size, device=device)}

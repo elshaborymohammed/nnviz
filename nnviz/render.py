@@ -20,21 +20,30 @@ from .style import OP_SYMBOLS, Theme, categorize, human_count
 class Cluster:
     id: str
     nodes: Set[str]
-    kind: str                  # "module" | "repeat" | "sublayer"
+    kind: str                  # "module" | "repeat" | "sublayer" | "block"
     label: str = ""
     index: int = 0             # sublayer number inside its block
     children: List["Cluster"] = field(default_factory=list)
+    info: dict = field(default_factory=dict)   # open blocks: kind, title, params
 
 
 def build_clusters(graph: Graph, residuals: List[Residual],
                    group_pattern: Optional[str] = r"(^|\.)(encoder|decoder)$",
                    show_repeats: bool = True, show_sublayers: bool = True,
                    sublayer_word: str = "sublayer") -> List[Cluster]:
-    """Compute properly nested clusters: module groups ⊇ repeat blocks ⊇ sublayers."""
+    """Compute properly nested clusters: module groups ⊇ repeat blocks ⊇
+    sublayers ⊇ open blocks (attention / feed-forward drawn with ``expand``)."""
     def scoped(scope):
         return {n.id for n in graph.nodes.values()
                 if n.kind in ("module", "op", "param")
                 and (n.path == scope or n.path.startswith(scope + "."))}
+
+    # Open blocks (expand=...): every node tagged with the same group id.
+    blocks: Dict[str, Set[str]] = defaultdict(set)
+    infos = graph.meta.get("groups", {})
+    for n in graph.nodes.values():
+        if n.meta.get("group") in infos:
+            blocks[n.meta["group"]].add(n.id)
 
     candidates: List[Cluster] = []
     if group_pattern:
@@ -53,11 +62,18 @@ def build_clusters(graph: Graph, residuals: List[Residual],
     if show_sublayers:
         for r in residuals:
             ids = {n for n in r.span if n in graph.nodes and graph.nodes[n].kind != "input"}
+            for members in blocks.values():   # e.g. the K / V side of cross-attention
+                if members & ids:
+                    ids |= members
             if len(ids) >= 2:
                 candidates.append(Cluster(f"sub_{r.merge}", ids, "sublayer"))
 
+    for gid, members in blocks.items():
+        candidates.append(Cluster(f"block_{gid}", members, "block",
+                                  infos[gid].get("title", ""), info=infos[gid]))
+
     accepted: List[Cluster] = []
-    priority = {"module": 0, "repeat": 1, "sublayer": 2}
+    priority = {"module": 0, "repeat": 1, "sublayer": 2, "block": 3}
     for c in sorted(candidates, key=lambda c: (priority[c.kind], -len(c.nodes))):
         if c.kind == "sublayer":
             # Clip a residual span to the block containing its merge point
@@ -84,7 +100,7 @@ def build_clusters(graph: Graph, residuals: List[Residual],
     # Number sublayers inside each parent in execution order.
     def number(clusters: List[Cluster]):
         subs = sorted((c for c in clusters if c.kind == "sublayer"),
-                      key=lambda c: min(graph.nodes[n].order for n in c.nodes))
+                      key=lambda c: min(graph.nodes[n].sort_key for n in c.nodes))
         for i, c in enumerate(subs, 1):
             c.index = i
             c.label = _ordinal(i) + "\n" + sublayer_word
@@ -130,6 +146,7 @@ class RenderOptions:
 
 class GraphvizRenderer:
     MIN_BLOCK_WIDTH = 1.9      # inches
+    MIN_INNER_WIDTH = 1.2      # blocks inside an open attention / FFN box
     BLOCK_MARGIN = 0.25        # inches of padding left and right of block text
     SYMBOL_SIZE = 0.32         # diameter of ⊕-style operator circles
 
@@ -138,8 +155,10 @@ class GraphvizRenderer:
         self.opt = options
         self._junction_ids: Set[str] = set()
         self._elbow_ids: Set[str] = set()
+        self._mirror_ids: Set[str] = set()
         self._lane: Dict[str, str] = {}
         self._block_width = self.MIN_BLOCK_WIDTH
+        self._inner_width = self.MIN_INNER_WIDTH
 
     # -------------------------------------------------------------- DOT text
     def to_dot(self, graph: Graph, clusters: List[Cluster]) -> str:
@@ -156,6 +175,10 @@ class GraphvizRenderer:
         ]
         if o.title:
             lines.append(f'  labelloc=t; label=<{o.title}>;')
+        if graph.meta.get("groups"):
+            # Dot's last crossing pass over clusters would undo the Q → K → V order
+            # of open attention blocks.
+            lines.append('  remincross=false;')
 
         placed: Set[str] = set()
         sublayer_of: Dict[str, Cluster] = {}
@@ -177,8 +200,11 @@ class GraphvizRenderer:
         self._lane = self._lanes(graph, edges) if o.align_lanes else {}
         elbows: Dict[str, List[tuple]] = {}
         if o.splines in ("ortho", "polyline"):
-            edges = self._add_elbows(edges, junctions, elbows)
+            sublayers = {c.id: c for c in sublayer_of.values()}
+            edges = self._add_elbows(edges, junctions, sublayers, elbows)
         self._block_width = self._uniform_width(graph) if o.uniform_width else self.MIN_BLOCK_WIDTH
+        self._inner_width = self._uniform_width(graph, inner=True) if o.uniform_width \
+            else self.MIN_INNER_WIDTH
 
         def emit_cluster(c: Cluster, indent: str):
             out = [f'{indent}subgraph "cluster_{c.id}" {{']
@@ -194,6 +220,31 @@ class GraphvizRenderer:
                        f'{_lines(c.label)}</FONT>') if o.show_sublayer_labels else '""'
                 out.append(f'{inner}style="filled,rounded"; color="{fill}"; fillcolor="{fill}";'
                            f' margin=10; label=<{lbl}>; labeljust=r; labelloc=t;')
+            elif c.kind == "block":
+                kind = c.info.get("kind", "")
+                sub = []
+                if o.show_details and c.info.get("detail"):
+                    sub.append(c.info["detail"])
+                if o.show_params and c.info.get("params"):
+                    sub.append(f'{human_count(c.info["params"])} params')
+                lbl = f'<B>{_lines(c.label)}</B>'
+                if sub:
+                    lbl += "<BR/>" + _font(" · ".join(sub), t.small_font_size, t.muted_color)
+                fill = t.block_fills.get(kind, t.block_fills.get("default", "white"))
+                top = "b" if o.direction == "BT" else "t"     # BT flips label sides
+                out.append(f'{inner}style="rounded,filled"; color="{t.block_border}"; penwidth=0.9;'
+                           f' fillcolor="{fill}"; margin=12; labeljust=c; labelloc={top};'
+                           f' label=<{lbl}>;')
+                # Q, K, V projections (and fused-projection taps) side by side, in order.
+                tiers = defaultdict(list)
+                for n in c.nodes:
+                    if graph.nodes[n].meta.get("role_rank") is not None:
+                        tiers[graph.nodes[n].meta.get("role_tier", "proj")].append(n)
+                for row in tiers.values():
+                    row.sort(key=lambda n: graph.nodes[n].meta["role_rank"])
+                    if len(row) > 1:
+                        out.append(f'{inner}{{rank=same; {"; ".join(chr(34) + r + chr(34) for r in row)};}}')
+                        out += [f'{inner}"{a}" -> "{b}" [style=invis];' for a, b in zip(row, row[1:])]
             else:
                 out.append(f'{inner}style="rounded"; color="{t.module_border}"; penwidth=0.8;'
                            f' bgcolor="transparent"; margin=16; labeljust=c; labelloc=t;'
@@ -204,10 +255,12 @@ class GraphvizRenderer:
             for jid in junctions.get(c.id, []):
                 out.append(inner + _stmt(jid, self._lane_attrs(jid), shape="point", width=0.06,
                                          color=t.edge_color))
-            for eid, merge in elbows.get(c.id, []):
-                out.append(inner + _stmt(eid, {}, shape="point", width=0.01, style="invis"))
-                out.append(f'{inner}{{rank=same; "{merge}"; "{eid}";}}')
-            for nid in sorted(c.nodes - child_nodes, key=lambda n: graph.nodes[n].order):
+            for eid, mid, merge in elbows.get(c.id, []):
+                for pid in filter(None, (eid, mid)):
+                    out.append(inner + _stmt(pid, {}, shape="point", width=0.01, style="invis"))
+                same = "; ".join(f'"{p}"' for p in (mid, merge, eid) if p)
+                out.append(f'{inner}{{rank=same; {same};}}')
+            for nid in sorted(c.nodes - child_nodes, key=lambda n: graph.nodes[n].sort_key):
                 if nid not in placed:
                     placed.add(nid)
                     out.append(inner + self._node(graph.nodes[nid], sublayer_of.get(nid)))
@@ -230,9 +283,12 @@ class GraphvizRenderer:
                 lines.append(f'  {{rank=same; "{sid}"; "{n.id}";}}')
                 lines.append(f'  "{sid}" -> "{n.id}" [style=invis];')
 
-        aux = self._junction_ids | self._elbow_ids
+        aux = self._junction_ids | self._elbow_ids | self._mirror_ids
         for e in edges:
-            if e.src not in graph.nodes and e.src not in aux or e.dst not in graph.nodes and e.dst not in aux:
+            if (e.src not in graph.nodes and e.src not in aux) or (e.dst not in graph.nodes and e.dst not in aux):
+                continue
+            if e.kind == "mirror":
+                lines.append(f'  "{e.src}" -> "{e.dst}" [style=invis, weight=0];')
                 continue
             attrs = []
             if e.dst in aux:
@@ -248,7 +304,9 @@ class GraphvizRenderer:
                 if o.splines == "polyline" and e.dst not in self._elbow_ids:   # ortho ignores ports
                     attrs += ['tailport=e', 'headport=e'] if o.direction in ("BT", "TB") else \
                              ['tailport=s', 'headport=s']
-            if o.show_shapes and e.shape:
+            # A skip edge routed via an elbow carries the junction's shape, already
+            # labelled on the main line; a second label would only widen one side.
+            if o.show_shapes and e.shape and e.dst not in self._elbow_ids:
                 attrs.append(f'xlabel="{"×".join(str(s) for s in e.shape)}"')
             lines.append(f'  "{e.src}" -> "{e.dst}"' + (f' [{", ".join(attrs)}]' if attrs else "") + ";")
         lines.append("}")
@@ -284,16 +342,23 @@ class GraphvizRenderer:
         return out
 
     def _add_elbows(self, edges: List[Edge], junctions: Dict[str, List[str]],
-                    elbows: Dict[str, List[tuple]]) -> List[Edge]:
+                    sublayers: Dict[str, Cluster], elbows: Dict[str, List[tuple]]) -> List[Edge]:
         """Route each junction → merge residual through an invisible elbow point.
 
         Orthogonal splines ignore edge ports, so a residual can end up drawn on
         either side of its lane, sometimes straight through the blocks.  An elbow
         placed in the merge node's rank, just right of it (a flat ``merge → elbow``
         edge orders the two), pins the route: up the right-hand side, then into
-        the merge from the right.
+        the merge from the right.  An invisible copy of that route on the left
+        (``junction → mirror → merge``) reserves the same space there, so the
+        blocks stay centred in their boxes however the skip line is drawn.  It is
+        left out when another input enters the sublayer (the encoder memory of a
+        cross-attention): crossing it would push the blocks off their lane.
         """
         cluster_of = {jid: cid for cid, jids in junctions.items() for jid in jids}
+        side_input = {cid for cid, c in sublayers.items()
+                      if any(d.dst in c.nodes and d.src not in c.nodes and d.src not in self._junction_ids
+                             for d in edges)}
         out = []
         for e in edges:
             if e.kind != "residual" or e.src not in cluster_of:
@@ -301,9 +366,18 @@ class GraphvizRenderer:
                 continue
             eid = f"elbow_{e.src}__{e.dst}"
             self._elbow_ids.add(eid)
-            elbows.setdefault(cluster_of[e.src], []).append((eid, e.dst))
+            cid = cluster_of[e.src]
+            mid = None if cid in side_input else self._mirror_of(eid)
+            elbows.setdefault(cid, []).append((eid, mid, e.dst))
             out += [Edge(e.src, eid, e.shape, "residual"), Edge(e.dst, eid, None, "elbow")]
+            if mid:
+                self._mirror_ids.add(mid)
+                out += [Edge(e.src, mid, None, "mirror"), Edge(mid, e.dst, None, "mirror")]
         return out
+
+    @staticmethod
+    def _mirror_of(elbow_id: str) -> str:
+        return "mirror_" + elbow_id[len("elbow_"):]
 
     # ----------------------------------------------------------------- lanes
     def _lanes(self, graph: Graph, edges: List[Edge]) -> Dict[str, str]:
@@ -331,10 +405,10 @@ class GraphvizRenderer:
 
         ids = list(graph.nodes) + sorted(self._junction_ids)
         depth: Dict[str, int] = {}          # longest chain of predecessors
-        for nid in sorted(ids, key=lambda i: (node_of(i).order, i not in self._junction_ids)):
+        for nid in sorted(ids, key=lambda i: (node_of(i).order, i not in self._junction_ids, i)):
             depth[nid] = 1 + max((depth.get(p, 0) for p in preds[nid]), default=0)
 
-        starts = sorted(ids, key=lambda i: (node_of(i).kind != "output", -node_of(i).order))
+        starts = sorted(ids, key=lambda i: (node_of(i).kind != "output", -node_of(i).order, i))
         lane: Dict[str, str] = {}
         for start in starts:
             if start in lane:
@@ -343,9 +417,11 @@ class GraphvizRenderer:
             while cur is not None:
                 lane[cur] = name
                 free = [p for p in preds[cur] if p not in lane]
-                cur = max(free, key=lambda p: (shared_scope(p, cur), depth[p], node_of(p).order),
+                cur = max(free, key=lambda p: (shared_scope(p, cur), depth[p], node_of(p).sort_key),
                           default=None)
-        return lane
+        # Q / K / V branches of open attention are kept in reading order by
+        # same-rank edges instead; a lane would pin one of them to the centre.
+        return {n: name for n, name in lane.items() if node_of(n).meta.get("role_rank") is None}
 
     # ----------------------------------------------------------------- nodes
     def _node(self, n: Node, sublayer: Optional[Cluster]) -> str:
@@ -391,6 +467,9 @@ class GraphvizRenderer:
             rows.append((n.name, t.small_font_size, t.muted_color))
         if o.show_details and n.detail:
             rows.append((n.detail, t.small_font_size, t.muted_color))
+        if n.meta.get("extras"):
+            rows.append((" · ".join(dict.fromkeys(n.meta["extras"])), t.small_font_size,
+                         t.extras_color))
         if o.show_params and n.params:
             rows.append((f"{human_count(n.params)} params", t.small_font_size, t.param_color))
         return rows
@@ -401,26 +480,32 @@ class GraphvizRenderer:
                         for text, size, color in self._block_rows(n))
         label = f'<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="1">{cells}</TABLE>>'
         fill = t.fill(categorize(n))
-        if sublayer is not None and t.sublayer_node_fill and fill == t.fill("default"):
+        inner = bool(n.meta.get("group"))
+        if sublayer is not None and not inner and t.sublayer_node_fill and fill == t.fill("default"):
             fill = t.sublayer_node_fill
+        width = self._inner_width if inner else self._block_width
         return _stmt(n.id, self._lane_attrs(n.id), shape="box", style="rounded,filled",
                      fillcolor=fill, margin=f"{self.BLOCK_MARGIN},0.06",
-                     width=f"{self._block_width:.2f}", label=label)
+                     width=f"{width:.2f}", label=label)
 
-    def _uniform_width(self, graph: Graph) -> float:
-        """Width (inches) that fits the widest block, so every block lines up."""
-        widest = max((_text_width(text, size) for n in graph.nodes.values() if self._is_block(n)
+    def _uniform_width(self, graph: Graph, inner: bool = False) -> float:
+        """Width (inches) that fits the widest block, so every block lines up.
+        Blocks inside open attention / FFN boxes (``inner``) get their own width,
+        so side-by-side Q / K / V projections stay compact."""
+        widest = max((_text_width(text, size) for n in graph.nodes.values()
+                      if self._is_block(n) and bool(n.meta.get("group")) == inner
                       for text, size, _ in self._block_rows(n)), default=0.0)
-        return max(self.MIN_BLOCK_WIDTH, widest + 2 * self.BLOCK_MARGIN)
+        floor = self.MIN_INNER_WIDTH if inner else self.MIN_BLOCK_WIDTH
+        return max(floor, widest + 2 * self.BLOCK_MARGIN)
 
     # ----------------------------------------------------------------- output
     def render(self, dot: str, path: str) -> Path:
         path = Path(path)
         fmt = path.suffix.lstrip(".").lower() or "png"
+        path.parent.mkdir(parents=True, exist_ok=True)
         if fmt == "dot":
             path.write_text(dot)
             return path
-        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(self.render_bytes(dot, fmt))
         return path
 

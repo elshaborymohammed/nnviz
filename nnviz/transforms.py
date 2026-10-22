@@ -6,28 +6,14 @@ graph, so pipelines can be reordered, extended or replaced freely.
 from __future__ import annotations
 
 import re
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, Optional
 
 from torch import nn
 
 from .analysis import adjacency, find_residuals, is_merge_add
-from .graph import Graph, Node
+from .graph import Graph, Node, common_scope, in_scope
 from .style import categorize, friendly_name, module_detail
 from .tracer import count_params
-
-
-def _in_scope(path: str, scope: str) -> bool:
-    return path == scope or path.startswith(scope + ".")
-
-
-def _common_scope(paths: List[str]) -> str:
-    parts = [p.split(".") for p in paths]
-    common = []
-    for level in zip(*parts):
-        if len(set(level)) != 1:
-            break
-        common.append(level[0])
-    return ".".join(common)
 
 
 # ------------------------------------------------------------------- cleanup
@@ -58,6 +44,24 @@ def record_attention_flags(graph: Graph) -> None:
             n.meta["masked"] = True
 
 
+def rehome_shared_modules(graph: Graph) -> None:
+    """Move calls to a shared module into the scope that called them.
+
+    A module owned by one scope but called from another (e.g. a single
+    RotaryEmbedding stored on the model and used by every attention layer)
+    would otherwise sit outside the block that uses it, once per call, and
+    stop that block from collapsing into its parent or into an ``N×`` group.
+    """
+    for n in graph.nodes.values():
+        caller = n.meta.get("parent") or ""
+        if n.kind != "module" or not caller or not n.path:
+            continue
+        if in_scope(n.path, caller) or in_scope(caller, n.path):
+            continue  # an ordinary child (or the caller itself)
+        n.meta["owner_path"] = n.path
+        n.path = f"{caller}.{n.path}"
+
+
 # ------------------------------------------------------------- collapsing
 def default_collapse_rule(pattern: str = r"attention|attn|mlp|feed_?forward|ffn|intermediate"
                                          r"|embedding|positional|pos_?enc|rotary"):
@@ -68,15 +72,21 @@ def default_collapse_rule(pattern: str = r"attention|attn|mlp|feed_?forward|ffn|
 def collapse_modules(graph: Graph, model: nn.Module,
                      rule: Callable[[str, nn.Module], bool],
                      max_depth: Optional[int] = None,
-                     keep_residuals: bool = True) -> None:
+                     keep_residuals: bool = True,
+                     expand: Optional[Callable[[str, nn.Module], Optional[str]]] = None) -> None:
     """Merge every node inside a module scope into one node.
 
     A container is collapsed when ``rule(name, module)`` is true or when its
     depth equals ``max_depth``.  With ``keep_residuals`` a module that contains
     a skip connection is left expanded, so the connection stays visible.
+
+    ``expand(name, module)`` returning a kind (``"attention"``, ``"ffn"``)
+    keeps that module open so its insides are drawn; attention scopes are
+    remembered in ``graph.meta["expanded_scopes"]`` to be boxed later.
     """
     modules = dict(model.named_modules())
     merge_points = {r.merge for r in find_residuals(graph, mark_edges=False)}
+    expanded = graph.meta.setdefault("expanded_scopes", {})
     scopes = sorted({n.path for n in graph.nodes.values() if n.kind == "op"}
                     | set(graph.meta.get("containers", {})),
                     key=lambda s: (s.count("."), s))
@@ -85,23 +95,35 @@ def collapse_modules(graph: Graph, model: nn.Module,
             continue
         module = modules[scope]
         depth = scope.count(".") + 1
+        members = [n for n in graph.nodes.values()
+                   if in_scope(n.path, scope) and n.kind in ("module", "op", "param")]
+        ids = {n.id for n in members}
+        kind = expand(scope, module) if expand else None
+        if kind:
+            # Kept open. An attention module holding a skip connection (BERT's
+            # BertAttention) is a wrapper: the attention proper is inside it.
+            if kind == "attention" and members and not merge_points & ids \
+                    and not any(in_scope(scope, s) for s in expanded):
+                expanded[scope] = kind
+            continue
         if not (rule(scope, module) or (max_depth is not None and depth >= max_depth)):
             continue
-        members = [n for n in graph.nodes.values()
-                   if _in_scope(n.path, scope) and n.kind in ("module", "op", "param")]
         if not members:
             continue
-        ids = {n.id for n in members}
         if keep_residuals and not (max_depth is not None and depth >= max_depth) \
                 and merge_points & ids:
             continue  # collapsing would hide a skip connection
         ops = {n.type for n in members if n.kind == "op"}
+        # Name a positional encoding folded into the block (e.g. RoPE inside attention)
+        extras = ["RoPE" if re.search("rotary|rope", m.type, re.I) else "Positional encoding"
+                  for m in members if m.path != scope and categorize(m) == "positional"]
         container = graph.meta.get("containers", {}).get(scope)
         merged = Node(
             id=f"mod_{scope}", kind="module", type=type(module).__name__, name=scope,
             path=scope, params=count_params(module),
             order=max(n.order for n in members),
             meta={"module": module, "collapsed": True, "inner_ops": ops,
+                  **({"extras": list(dict.fromkeys(extras))} if extras else {}),
                   "masked": any(n.meta.get("masked") for n in members),
                   "kwargs": container.meta.get("kwargs", {}) if container else {},
                   "in_shape": container.meta.get("in_shape") if container else None,
@@ -134,8 +156,8 @@ def collapse_repeats(graph: Graph, model: nn.Module, min_repeat: int = 2) -> Non
             if len(run) < min_repeat:
                 continue
             instances = [sorted((n for n in graph.nodes.values()
-                                 if n.kind != "input" and _in_scope(n.path, r)),
-                                key=lambda n: n.order) for r in run]
+                                 if n.kind != "input" and in_scope(n.path, r)),
+                                key=lambda n: n.sort_key) for r in run]
             instances = [inst for inst in instances if inst]
             if len(instances) < min_repeat:
                 continue
@@ -168,9 +190,13 @@ def collapse_repeats(graph: Graph, model: nn.Module, min_repeat: int = 2) -> Non
 FFN_CATEGORIES = {"linear", "activation", "dropout", "ffn", "merge"}
 
 
-def merge_feed_forward(graph: Graph) -> None:
-    """Collapse the body of a residual branch made only of linear layers and
-    activations (``Linear → ReLU → Linear``, SwiGLU, ...) into ``Feed Forward``."""
+def ffn_bodies(graph: Graph):
+    """Yield ``(ids, nodes)`` for each residual branch made only of linear
+    layers and activations (``Linear → ReLU → Linear``, SwiGLU, ...).
+
+    Residuals are found once, up front; each body is checked against the
+    graph as it is when yielded, so callers may rewrite it between bodies.
+    """
     for res in find_residuals(graph, mark_edges=False):
         body = [graph.nodes[n] for n in res.branch if n in graph.nodes]
         body = [n for n in body if categorize(n) != "norm"]
@@ -188,18 +214,58 @@ def merge_feed_forward(graph: Graph) -> None:
             continue
         if not any(categorize(n) in ("linear", "ffn") for n in body):
             continue
+        if any(n.meta.get("group") for n in body):
+            continue   # already drawn open (e.g. inside an expanded attention)
         ids = {n.id for n in body}
         entries = {e.src for e in graph.edges if e.dst in ids and e.src not in ids}
         if len(entries) != 1:
             continue
-        detail = _width_detail(graph, ids)
-        scope = _common_scope([n.path for n in body])
+        yield ids, body
+
+
+def merge_feed_forward(graph: Graph) -> None:
+    """Collapse the body of a residual branch made only of linear layers and
+    activations (``Linear → ReLU → Linear``, SwiGLU, ...) into ``Feed Forward``."""
+    for ids, body in ffn_bodies(graph):
+        detail = width_detail(graph, ids)
+        scope = common_scope([n.path for n in body])
+        # In data-flow order: hooks can record a module after the ops it wraps.
+        flow = sorted(body, key=lambda n: len(graph.ancestors(n.id) & ids))
+        extras = [extra_label(n) for n in flow if categorize(n) in ("activation", "dropout")]
         graph.merge(ids, Node(
             id=f"ffn_{min(ids)}", kind="module", type="FeedForward",
             name=scope, path=scope,
             params=sum(n.params for n in body), order=max(n.order for n in body),
             label="Feed Forward", detail=detail, category="ffn",
-            meta={"repeat": body[0].meta.get("repeat")}))
+            meta={"repeat": body[0].meta.get("repeat"), "extras": list(dict.fromkeys(extras))}))
+
+
+def fuse_linear_extras(graph: Graph) -> None:
+    """Fold the activation and dropout right after a linear layer into it,
+    shown as one extra line on the block (``ReLU · Dropout p=0.2``)."""
+    preds, succs = adjacency(graph)
+    for n in sorted(graph.nodes.values(), key=lambda n: n.sort_key):
+        if n.id not in graph.nodes or categorize(n) != "linear" or n.kind not in ("module", "op") \
+                or n.meta.get("group"):
+            continue   # blocks drawn open (expand=...) show their activations themselves
+        extras = n.meta.setdefault("extras", [])
+        tail = n.id
+        while len(succs.get(tail, [])) == 1:
+            nxt = graph.nodes.get(succs[tail][0])
+            if nxt is None or categorize(nxt) not in ("activation", "dropout") \
+                    or len(preds.get(nxt.id, [])) != 1:
+                break
+            extras.append(extra_label(nxt))
+            graph.dissolve(nxt.id)
+            preds, succs = adjacency(graph)
+
+
+def extra_label(n: Node) -> str:
+    """How an activation / dropout folded into a block is written on it."""
+    if categorize(n) == "dropout":
+        p = n.detail or module_detail(n.meta.get("module"))
+        return "Dropout" + (f" {p}" if p else "")
+    return friendly_name(n.type)
 
 
 def merge_add_norm(graph: Graph) -> None:
@@ -215,7 +281,7 @@ def merge_add_norm(graph: Graph) -> None:
         if categorize(norm) != "norm" or len(preds.get(norm.id, [])) != 1:
             continue
         add = graph.nodes[nid]
-        if add.kind == "op" and not _in_scope(norm.path, add.path):
+        if add.kind == "op" and not in_scope(norm.path, add.path):
             continue  # e.g. last block's residual feeding the model's final norm
         graph.merge({nid, norm.id}, Node(
             id=f"addnorm_{norm.id}", kind="module", type=norm.type, name=norm.name,
@@ -238,7 +304,7 @@ INPUT_LABELS = {
 
 def assign_labels(graph: Graph, architecture: str) -> None:
     """Choose human-friendly titles, detail lines and categories."""
-    preds, succs = adjacency(graph)
+    preds, _ = adjacency(graph)
     for n in graph.nodes.values():
         cat = categorize(n)
         n.category = cat
@@ -261,7 +327,7 @@ def assign_labels(graph: Graph, architecture: str) -> None:
         elif cat == "attention":
             data_in = [p for p in preds[n.id]
                        if categorize(graph.nodes[p]) not in ("positional", "param", "input")
-                       or graph.nodes[p].kind == "input" and not re.search("mask", graph.nodes[p].name)]
+                       or (graph.nodes[p].kind == "input" and not re.search("mask", graph.nodes[p].name))]
             data_in = [p for p in data_in if categorize(graph.nodes[p]) not in ("positional", "param")]
             in_decoder = re.search(r"(^|\.)decoder", n.name or "") is not None
             if len(data_in) >= 2:
@@ -294,7 +360,7 @@ def assign_labels(graph: Graph, architecture: str) -> None:
             n.meta.setdefault("class_name", n.type)
 
 
-def _width_detail(graph: Graph, ids) -> Optional[str]:
+def width_detail(graph: Graph, ids: set[str]) -> Optional[str]:
     """``d_in → d_hidden → d_out`` from the last dimension of tensor shapes."""
     def width(e):
         return e.shape[-1] if e.shape else None
